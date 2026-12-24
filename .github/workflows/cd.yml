@@ -1,0 +1,136 @@
+name: Deploy to Compute instance
+
+on:
+  push:
+    branches:
+      - backend
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+          cache: maven
+
+      - name: Build with Maven
+        run: mvn clean package
+
+      - name: Copy JAR
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.OCI_HOST }}
+          username: ${{ secrets.OCI_USER }}
+          key: ${{ secrets.OCI_SSH_KEY }}
+          port: ${{ secrets.OCI_PORT }}
+          source: target/*.jar
+          target: /tmp/
+
+      - name: Restart Application
+        uses: appleboy/ssh-action@v1
+        env:
+          JWT_SECRET: ${{ secrets.JWT_SECRET }}
+          CONFIRMATION_BASE_URL: ${{ secrets.CONFIRMATION_BASE_URL }}
+          CONFIRMATION_TOKEN_EXPIRY_HOURS: ${{ secrets.CONFIRMATION_TOKEN_EXPIRY_HOURS }}
+          MAIL_FROM: ${{ secrets.MAIL_FROM }}
+          MAIL_HOST: ${{ secrets.MAIL_HOST }}
+          MAIL_PORT: ${{ secrets.MAIL_PORT }}
+          MAIL_USERNAME: ${{ secrets.MAIL_USERNAME }}
+          MAIL_PASSWORD: ${{ secrets.MAIL_PASSWORD }}
+          MAIL_SMTP_AUTH: ${{ secrets.MAIL_SMTP_AUTH }}
+          MAIL_SMTP_STARTTLS: ${{ secrets.MAIL_SMTP_STARTTLS }}
+        with:
+          host: ${{ secrets.OCI_HOST }}
+          username: ${{ secrets.OCI_USER }}
+          key: ${{ secrets.OCI_SSH_KEY }}
+          port: ${{ secrets.OCI_PORT }}
+          envs: JWT_SECRET,CONFIRMATION_BASE_URL,CONFIRMATION_TOKEN_EXPIRY_HOURS,MAIL_FROM,MAIL_HOST,MAIL_PORT,MAIL_USERNAME,MAIL_PASSWORD,MAIL_SMTP_AUTH,MAIL_SMTP_STARTTLS
+          script: |
+            set -euo pipefail
+
+            APP_DIR=/home/ubuntu/vehicleMonitoring
+            SERVICE_FILE=/etc/systemd/system/monitoring.service
+
+            if [ ! -f "$SERVICE_FILE" ]; then
+              echo "Service file not found: $SERVICE_FILE"
+              exit 1
+            fi
+
+            upsert_environment() {
+              local key="$1"
+              local value="$2"
+              local escaped
+              escaped=$(printf '%s' "$value" | sed 's/\\/\\\\/g; s/"/\\"/g')
+
+              # Remove any existing Environment line for this key
+              sudo sed -i "/^Environment=\"${key}=/d" "$SERVICE_FILE"
+
+              # Insert the new Environment line right after [Service]
+              sudo sed -i "/^\[Service\]/a Environment=\"${key}=${escaped}\"" "$SERVICE_FILE"
+            }
+
+            # The application refuses to start without a signing key, so fail here with a
+            # clear message rather than after the JAR is already swapped in.
+            if [ -z "${JWT_SECRET:-}" ]; then
+              echo "JWT_SECRET secret is not configured for this repository."
+              exit 1
+            fi
+
+            upsert_environment "JWT_SECRET" "${JWT_SECRET}"
+            upsert_environment "CONFIRMATION_BASE_URL" "${CONFIRMATION_BASE_URL}"
+            upsert_environment "CONFIRMATION_TOKEN_EXPIRY_HOURS" "${CONFIRMATION_TOKEN_EXPIRY_HOURS:-24}"
+            upsert_environment "MAIL_FROM" "${MAIL_FROM}"
+            upsert_environment "MAIL_HOST" "${MAIL_HOST}"
+            upsert_environment "MAIL_PORT" "${MAIL_PORT:-587}"
+            upsert_environment "MAIL_USERNAME" "${MAIL_USERNAME}"
+            upsert_environment "MAIL_PASSWORD" "${MAIL_PASSWORD}"
+            upsert_environment "MAIL_SMTP_AUTH" "${MAIL_SMTP_AUTH:-true}"
+            upsert_environment "MAIL_SMTP_STARTTLS" "${MAIL_SMTP_STARTTLS:-true}"
+
+            # Remove previous EnvironmentFile drop-in if it exists
+            if [ -f /etc/systemd/system/monitoring.service.d/mail.conf ]; then
+              sudo rm -f /etc/systemd/system/monitoring.service.d/mail.conf
+            fi
+            rm -f "$APP_DIR/mail.env" || true
+
+            sudo systemctl daemon-reload
+            sudo systemctl stop monitoring
+
+            mkdir -p "$APP_DIR/target"
+            mv /tmp/target/monitoring-backend-0.0.1-SNAPSHOT.jar \
+              "$APP_DIR/target/monitoring-backend-0.0.1-SNAPSHOT.jar"
+
+            sudo systemctl start monitoring
+            sudo systemctl status monitoring --no-pager
+
+      - name: Health Check
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.OCI_HOST }}
+          username: ${{ secrets.OCI_USER }}
+          key: ${{ secrets.OCI_SSH_KEY }}
+          port: ${{ secrets.OCI_PORT }}
+
+          script: |
+
+            sleep 10
+
+            for i in {1..40}; do
+              if curl -fs http://localhost:8080/actuator/health > /dev/null; then
+                echo "Application is healthy."
+                exit 0
+              fi
+            
+              echo "Waiting for Spring Boot..."
+              sleep 2
+            done
+            
+            echo "Application failed to start."
+            exit 1
